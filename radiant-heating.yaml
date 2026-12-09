@@ -1,0 +1,221 @@
+# Radiant heating control for Home Assistant, loaded as a package:
+#   homeassistant:
+#     packages:
+#       radiant_heating: !include radiant-heating.yaml
+#
+# LOG ONLY: it works out what it would do and records it. Nothing in this file
+# changes the thermostat; the only outside effect is phone alerts.
+# To remove all of it, delete this file and its line there, then restart.
+#
+# Before loading, set these up (README.md has the details):
+#   - climate.thermostat: rename your thermostat's entity to this, or replace it below.
+#   - Label "heating_room": each room temperature sensor to average and watch for freezing.
+#   - Label "heating_watch": other temperature sensors to watch for freezing only.
+#   - notify.mobile_app_your_phone: replace with your phone's notify action.
+
+input_boolean:
+  heating_would_call:
+    name: Heating would call for heat (log only)
+    icon: mdi:radiator
+
+climate:
+  # Drives the input_boolean above, not the boiler. The cycle times suit a slow
+  # floor: at least 10 minutes on, then at least 15 off.
+  - platform: generic_thermostat
+    name: Heating (log only)
+    unique_id: heating_log_only
+    heater: input_boolean.heating_would_call
+    target_sensor: sensor.heating_control_temperature
+    target_temp: 70
+    min_temp: 60
+    max_temp: 73
+    cold_tolerance: 0.3
+    hot_tolerance: 0.3
+    min_cycle_duration: "00:10:00"
+    cycle_cooldown: "00:15:00"
+    initial_hvac_mode: heat
+    precision: 0.1
+
+template:
+  - triggers:
+      - trigger: time_pattern
+        minutes: "/5"
+      - trigger: homeassistant
+        event: start
+    actions:
+      - variables:
+          # A room counts if it reads 41 to 95 °F and its device reported in the
+          # last 2 hours. Zigbee sensors don't rewrite a value that hasn't
+          # changed, so any reading from the same device (humidity, battery)
+          # shows it is alive.
+          rooms: >-
+            {% set ns = namespace(out=[]) %}
+            {% for e in label_entities('heating_room') | select('match', 'sensor[.]') %}
+              {% set t = states(e) | float(-999) %}
+              {% set seen = device_entities(device_id(e)) | select('match', 'sensor[.]') | expand | map(attribute='last_reported') | list %}
+              {% set ok = 41 <= t <= 95 and seen | count > 0 and (now() - (seen | max)).total_seconds() < 7200 %}
+              {% set ns.out = ns.out + [{'room': area_name(e) or state_attr(e, 'friendly_name'), 't': t, 'ok': ok}] %}
+            {% endfor %}
+            {{ ns.out }}
+    sensor:
+      - name: Heating house average
+        unique_id: heating_house_average
+        device_class: temperature
+        state_class: measurement
+        unit_of_measurement: "°F"
+        availability: "{{ rooms | selectattr('ok') | list | count >= 3 }}"
+        state: "{{ (rooms | selectattr('ok') | map(attribute='t') | list | average(0)) | round(2) }}"
+      - name: Heating rooms counted
+        unique_id: heating_rooms_counted
+        state_class: measurement
+        state: "{{ rooms | selectattr('ok') | list | count }}"
+        attributes:
+          left_out: "{{ rooms | rejectattr('ok') | map(attribute='room') | list }}"
+
+  # What would be written to the thermostat at each change: 2 °F above its own
+  # reading (at most 73) to call for heat, 68 to stop.
+  - triggers:
+      - trigger: state
+        entity_id: input_boolean.heating_would_call
+        to: ["on", "off"]
+    sensor:
+      - name: Heating would set thermostat to
+        unique_id: heating_would_set
+        device_class: temperature
+        unit_of_measurement: "°F"
+        state: >-
+          {% if is_state('input_boolean.heating_would_call', 'on') %}
+            {{ [(state_attr('climate.thermostat', 'current_temperature') | float(71) + 2) | round(0), 73] | min }}
+          {% else %}68{% endif %}
+
+  - sensor:
+      # The house average, else the thermostat's own reading.
+      - name: Heating control temperature
+        unique_id: heating_control_temperature
+        device_class: temperature
+        state_class: measurement
+        unit_of_measurement: "°F"
+        state: >-
+          {{ states('sensor.heating_house_average') | float(state_attr('climate.thermostat', 'current_temperature')) }}
+        availability: >-
+          {{ has_value('sensor.heating_house_average')
+             or state_attr('climate.thermostat', 'current_temperature') is number }}
+    binary_sensor:
+      # House average under 50 °F, or any watched sensor under 45 °F, for 5 minutes.
+      - name: Heating freeze risk
+        unique_id: heating_freeze_risk
+        delay_on: "00:05:00"
+        state: >-
+          {% set watched = (label_entities('heating_room') + label_entities('heating_watch')) | select('match', 'sensor[.]') | list %}
+          {{ states('sensor.heating_house_average') | float(99) < 50
+             or watched | map('states') | map('float', 99) | select('lt', 45) | list | count > 0 }}
+
+automation:
+  - id: heating_alert_freeze
+    alias: Heating - freeze alert
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.heating_freeze_risk
+        to: "on"
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: Freeze risk at home
+          message: >-
+            House average {{ states('sensor.heating_house_average') }} °F.
+            Home Assistant has not changed the thermostat, so check the heat.
+          # iOS: a critical alert sounds even when the phone is silenced.
+          data:
+            push:
+              interruption-level: critical
+              sound:
+                name: default
+                critical: 1
+                volume: 1.0
+
+  # A floor is slow, but after 2 hours of calling for heat, some room should be 0.5 °F warmer.
+  - id: heating_alert_no_rise
+    alias: Heating - no warming alert
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: climate.thermostat
+        attribute: hvac_action
+        to: heating
+    actions:
+      - variables:
+          start: >-
+            {% set ns = namespace(d={}) %}
+            {% for e in label_entities('heating_room') | select('match', 'sensor[.]') %}
+              {% set ns.d = dict(ns.d, **{e: states(e) | float(-999)}) %}
+            {% endfor %}
+            {{ ns.d }}
+      - wait_for_trigger:
+          - trigger: state
+            entity_id: climate.thermostat
+            attribute: hvac_action
+            from: heating
+        timeout: "02:00:00"
+      # A sensor that stopped reporting counts as warmed, so it can't raise a false alarm.
+      - condition: template
+        value_template: >-
+          {% set ns = namespace(rose=false) %}
+          {% for e, t in start.items() if t > -999 %}
+            {% if states(e) | float(999) - t >= 0.5 %}{% set ns.rose = true %}{% endif %}
+          {% endfor %}
+          {{ wait.trigger is none and start | count > 0 and not ns.rose }}
+      - action: notify.mobile_app_your_phone
+        data:
+          title: Heat is on but nothing is warming
+          message: The thermostat has called for heat for 2 hours, and no room has warmed. Check the boiler and pump.
+
+  - id: heating_alert_lost
+    alias: Heating - lost thermostat or sensors alert
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: climate.thermostat
+        to: [unavailable, unknown]
+        for: "00:30:00"
+        id: the thermostat is unreachable
+      - trigger: template
+        value_template: "{{ not has_value('sensor.heating_house_average') }}"
+        for: "00:30:00"
+        id: too few room sensors are reporting for a house average
+    actions:
+      - action: notify.mobile_app_your_phone
+        data:
+          title: Heating problem
+          message: "For 30 minutes, {{ trigger.id }}."
+
+  # Each morning: any sensor silent for 6 hours, or a battery under 15 %.
+  - id: heating_alert_sensors
+    alias: Heating - daily sensor check
+    triggers:
+      - trigger: time
+        at: "10:00:00"
+    actions:
+      - variables:
+          problems: >-
+            {% set ns = namespace(out=[]) %}
+            {% for e in (label_entities('heating_room') + label_entities('heating_watch')) | select('match', 'sensor[.]') %}
+              {% set name = area_name(e) or state_attr(e, 'friendly_name') %}
+              {% set mine = device_entities(device_id(e)) | select('match', 'sensor[.]') | list %}
+              {% set seen = mine | expand | map(attribute='last_reported') | list %}
+              {% if not has_value(e) or seen | count == 0 or (now() - (seen | max)).total_seconds() > 21600 %}
+                {% set ns.out = ns.out + [name ~ ' not reporting'] %}
+              {% endif %}
+              {% for b in mine | select('is_state_attr', 'device_class', 'battery') %}
+                {% if states(b) | float(100) < 15 %}{% set ns.out = ns.out + [name ~ ' battery low'] %}{% endif %}
+              {% endfor %}
+            {% endfor %}
+            {% for b in device_entities(device_id('climate.thermostat')) | select('is_state_attr', 'device_class', 'battery') %}
+              {% if states(b) | float(100) < 15 %}{% set ns.out = ns.out + ['Thermostat battery low'] %}{% endif %}
+            {% endfor %}
+            {{ ns.out }}
+      - condition: template
+        value_template: "{{ problems | count > 0 }}"
+      - action: notify.mobile_app_your_phone
+        data:
+          title: Temperature sensors
+          message: "{{ problems | join(', ') }}"
